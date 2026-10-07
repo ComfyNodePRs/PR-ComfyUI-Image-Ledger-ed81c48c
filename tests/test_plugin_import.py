@@ -113,7 +113,8 @@ class PluginImportTests(unittest.TestCase):
         self.assertIn(("GET", "/image_ledger/global/status"), self.routes.paths)
         self.assertIn(("POST", "/image_ledger/global/stage"), self.routes.paths)
         self.assertIn(("POST", "/image_ledger/global/rerun_last"), self.routes.paths)
-        self.assertEqual(len(self.routes.paths), 14)
+        self.assertIn(("GET", "/image_ledger/global/history"), self.routes.paths)
+        self.assertIn(("GET", "/image_ledger/global/run/{token}"), self.routes.paths)
 
 
 if __name__ == "__main__":

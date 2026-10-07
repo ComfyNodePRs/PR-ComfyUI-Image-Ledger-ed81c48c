@@ -1,6 +1,6 @@
 [project]
 name = "comfyui-image-ledger"
-version = "0.2.0"
+version = "0.3.0"
 description = "Batch image-to-video without repeats: tracks which source images already produced a video, with a gallery, random pick, and rerun for any LoadImage workflow"
 readme = "README.md"
 requires-python = ">=3.10"

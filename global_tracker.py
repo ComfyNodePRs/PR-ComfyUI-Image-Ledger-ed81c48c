@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import threading
 import traceback
 import uuid
@@ -33,13 +34,13 @@ from .global_sources import (
     logical_join,
     pick_library_match,
     poor_destination,
+    source_reaches_output,
     unique_path,
     unsuffixed_filename,
     used_destination,
     workflow_name_from_extra,
 )
-from .ledger import Ledger
-
+from .ledger import Ledger, LedgerError
 
 SESSION_ID = f"global-{uuid.uuid4().hex}"
 _HOOKS_INSTALLED = False
@@ -76,14 +77,6 @@ def _category_of(relative: str, cfg: dict[str, Any] | None = None) -> str:
     )
 
 
-def _done_paths() -> set[str]:
-    """Completed sources that still sit in their category (move-on-success off)."""
-    try:
-        return _ledger().done_rel_paths(GLOBAL_CAMPAIGN)
-    except Exception:
-        return set()
-
-
 def _library_index(input_root: Path, skip_dir_names: list[str]) -> dict[str, list[Path]]:
     global _LIBRARY_INDEX, _LIBRARY_INDEX_KEY
     root = library_root(input_root, library_folder())
@@ -114,6 +107,16 @@ def _resolve_source(
     raw = (annotated or "").replace("\\", "/").strip()
     if not raw:
         return None
+    # An explicit library path is authoritative; another browser's last category
+    # or an unrelated input-root file with the same basename must not override it.
+    try:
+        direct = logical_join(input_root, raw)
+    except ValueError:
+        direct = None
+    if direct is not None and direct.is_file():
+        rel = input_relative(direct, input_root)
+        if is_library_rel(rel, library_folder()):
+            return rel, direct
     skip = list(skip_dir_names or [])
     index = _library_index(input_root, skip)
     digest = (expected_sha256 or "").strip().lower()
@@ -135,16 +138,6 @@ def _resolve_source(
                     continue
             return input_relative(cand, input_root), cand
 
-    # Already a library-relative path that exists.
-    try:
-        direct = logical_join(input_root, raw)
-    except ValueError:
-        direct = None
-    if direct is not None and direct.is_file():
-        rel = input_relative(direct, input_root)
-        if is_library_rel(rel, library_folder()):
-            return rel, direct
-
     library = pick_library_match(
         raw,
         index,
@@ -164,19 +157,19 @@ def _resolve_source(
 
 
 def _resolve_video(item: dict[str, str]) -> Path | None:
-    import folder_paths
-
     kind = (item.get("type") or "output").strip() or "output"
-    if kind == "temp":
-        root = Path(os.path.abspath(str(folder_paths.get_temp_directory())))
-    elif kind == "input":
-        root = Path(os.path.abspath(str(folder_paths.get_input_directory())))
-    else:
-        root = Path(os.path.abspath(str(folder_paths.get_output_directory())))
+    if kind != "output":
+        return None
+    root = _output_root()
     sub = (item.get("subfolder") or "").replace("\\", "/").strip("/")
     name = item.get("filename") or ""
-    path = Path(os.path.abspath(str(root.joinpath(*sub.split("/"), name) if sub else root / name)))
-    return path if path.is_file() else None
+    try:
+        path = logical_join(root, "/".join(filter(None, (sub, name))))
+        if not path.resolve().is_relative_to(root.resolve()):
+            return None
+        return path if path.is_file() else None
+    except (OSError, ValueError):
+        return None
 
 
 def _notify(payload: dict[str, Any]) -> None:
@@ -259,6 +252,25 @@ def stage_for_loadimage(path_hint: str) -> dict[str, Any]:
     }
 
 
+def reserve_for_loadimage(
+    path_hint: str, source_node_id: str, output_node_id: str = "", allow_done: bool = False,
+) -> dict[str, Any]:
+    if not source_node_id:
+        raise ValueError("Choose a source LoadImage node before running.")
+    staged = stage_for_loadimage(path_hint)
+    if not staged.get("ok"):
+        return staged
+    src = safe_input_file(staged["load_name"])
+    if src is None:
+        raise FileNotFoundError(path_hint)
+    ledger = _ledger()
+    digest = ledger.hash_file_cached(src)
+    run = ledger.reserve_global_source(
+        staged["load_name"], digest, source_node_id, output_node_id, allow_done,
+    )
+    return {**staged, "run": run}
+
+
 def move_source_to_used(
     abs_path: Path,
     rel_path: str,
@@ -320,7 +332,7 @@ def mark_sources(
                     break
             except Exception:
                 continue
-        preferred = _LAST_PICK_FOLDER or _category_of(_CURRENT_PICK, cfg)
+        preferred = _category_of(annotated, cfg) or _LAST_PICK_FOLDER or _category_of(_CURRENT_PICK, cfg)
         resolved = _resolve_source(
             annotated,
             input_root,
@@ -336,7 +348,7 @@ def mark_sources(
         if not is_watched_rel(rel_path, watch, skip):
             continue
         try:
-            digest = expected_sha or hash_func(abs_path)
+            digest = hash_func(abs_path)
         except OSError as error:
             errors.append(f"Could not read {rel_path}: {error}")
             continue
@@ -441,7 +453,37 @@ def on_execution_success(
     cfg = load_settings()
     if not cfg.get("enabled", True):
         return None
-    videos = extract_video_outputs(history_result, cfg.get("video_extensions") or [])
+    control = execution_control(extra_data)
+    refs = find_source_images_from_prompt(prompt, str(control.get("source_node_id") or ""))
+    if len(refs) != 1:
+        return None
+    token = str(control.get("token") or "")
+    if token:
+        run = _ledger().global_run(token)
+        if not run or run["state"] not in {"queued", "running"}:
+            raise LedgerError("This run's reservation is no longer active.")
+        if str(run["source_node_id"]) != refs[0].node_id:
+            raise LedgerError("The reserved source node does not match the executed graph.")
+        if run["prompt_id"] and run["prompt_id"] != str(prompt_id):
+            raise LedgerError("This reservation belongs to a different prompt.")
+        src = safe_input_file(refs[0].annotated)
+        if src is None or _ledger().hash_file_cached(src) != run["sha256"]:
+            raise LedgerError("The source image changed after queueing. It was not marked completed.")
+        control = {**control, "output_node_id": run["output_node_id"]}
+    output_id = str(control.get("output_node_id") or "")
+    outputs = (history_result or {}).get("outputs") or {}
+    if not output_id:
+        candidates = [
+            str(node_id) for node_id, value in outputs.items()
+            if extract_video_outputs({"outputs": {node_id: value}}, cfg.get("video_extensions") or [])
+            and source_reaches_output(prompt, refs[0].node_id, str(node_id))
+        ]
+        if len(candidates) != 1:
+            return None  # Never guess which of several video writers is the final result.
+        output_id = candidates[0]
+    if not source_reaches_output(prompt, refs[0].node_id, output_id):
+        return None
+    videos = extract_video_outputs(history_result, cfg.get("video_extensions") or [], output_id)
     if not videos:
         return None
     min_bytes = int(cfg.get("min_video_bytes") or 1)
@@ -458,16 +500,29 @@ def on_execution_success(
         chosen = path
     if chosen is None:
         return None
-    refs = [item.to_dict() for item in find_source_images_from_prompt(prompt)]
-    if not refs:
-        return None
     workflow_name = workflow_name_from_extra(extra_data or {})
     return mark_sources(
-        refs=refs,
+        refs=[item.to_dict() for item in refs],
         output_path=str(chosen),
         workflow_name=workflow_name,
         settings=cfg,
     )
+
+
+def execution_control(extra_data: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(extra_data, dict):
+        return {}
+    pnginfo = extra_data.get("extra_pnginfo")
+    if not isinstance(pnginfo, dict):
+        return {}
+    workflow = pnginfo.get("workflow")
+    if not isinstance(workflow, dict):
+        return {}
+    extra = workflow.get("extra")
+    if not isinstance(extra, dict):
+        return {}
+    control = extra.get("image_ledger_run") or extra.get("image_ledger") or {}
+    return control if isinstance(control, dict) else {}
 
 
 def _preview_payload(rel_path: str) -> dict[str, str]:
@@ -682,19 +737,29 @@ def list_pick_folders() -> list[dict[str, Any]]:
         for path in sorted(root.iterdir(), key=lambda item: item.name.casefold())
         if path.is_dir() and path.name.casefold() not in skip
     ]
-    counts = {name: 0 for name in names}
-    done = _done_paths()
-    for path in iter_library_images(root, skip):
+    done = _ledger().done_hashes(GLOBAL_CAMPAIGN) | _ledger().active_global_hashes()
+    seen: dict[str, set[str]] = {name: set() for name in names}
+    root_hashes: set[str] = set()
+    for path, digest in _ledger().hash_files_cached(iter_library_images(root, skip)):
         try:
             top = path.relative_to(root).parts[0]
         except ValueError:
             continue
-        if top in counts and input_relative(path, input_root).casefold() not in done:
-            counts[top] += 1
-    return [
+        if digest in done:
+            continue
+        if len(path.relative_to(root).parts) == 1:
+            root_hashes.add(digest)
+        elif top in seen:
+            seen[top].add(digest)
+    counts = {name: len(hashes) for name, hashes in seen.items()}
+    direct_images = any(p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS for p in root.iterdir())
+    folders = [
         {"path": f"{library}/{name}", "name": name, "pending": counts.get(name, 0)}
         for name in names
     ]
+    if direct_images:
+        folders.insert(0, {"path": library, "name": library, "pending": len(root_hashes), "root": True})
+    return folders
 
 
 def pending_files_in_category(category: str) -> list[Path]:
@@ -707,24 +772,38 @@ def pending_files_in_category(category: str) -> list[Path]:
     folder_abs = logical_join(input_root, category)
     if not folder_abs.is_dir():
         return []
-    done = _done_paths()
+    ledger = _ledger()
+    done = ledger.done_hashes(GLOBAL_CAMPAIGN) | ledger.active_global_hashes()
     files: list[Path] = []
-    for path in folder_abs.rglob("*"):
-        if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS:
-            continue
-        if path.name.startswith("."):
-            continue
+    for path in iter_library_images(folder_abs, skip_dirs):
         try:
             rel_parts = path.relative_to(folder_abs).parts
         except ValueError:
             continue
-        if any(part.casefold() in skip_dirs for part in rel_parts[:-1]):
-            continue
-        if input_relative(path, input_root).casefold() in done:
+        if category.casefold() == library_folder(cfg).casefold() and len(rel_parts) > 1:
             continue
         files.append(path)
-    files.sort(key=lambda item: item.relative_to(folder_abs).as_posix().casefold())
-    return files
+    files.sort(key=lambda item: natural_sort_key(item.relative_to(folder_abs).as_posix()))
+    unique: set[str] = set()
+    pending: list[Path] = []
+    for path, digest in ledger.hash_files_cached(files):
+        if digest in done or digest in unique:
+            continue
+        unique.add(digest)
+        pending.append(path)
+    return pending
+
+
+def natural_sort_key(value: str) -> tuple:
+    return tuple((1, int(part)) if part.isdigit() else (0, part.casefold()) for part in re.split(r"(\d+)", value))
+
+
+def completed_library_paths() -> list[str]:
+    cfg = load_settings()
+    ledger = _ledger()
+    done = ledger.done_hashes(GLOBAL_CAMPAIGN)
+    roots = iter_library_images(library_root(_input_root(), library_folder(cfg)), cfg["skip_dir_names"])
+    return [input_relative(path, _input_root()) for path, digest in ledger.hash_files_cached(roots) if digest in done]
 
 
 def resolve_preview_file(path_hint: str) -> Path | None:
@@ -771,11 +850,18 @@ def thumbnail_jpeg(rel_path: str, size: int = 360) -> bytes:
         buffer = BytesIO()
         canvas.save(buffer, format="JPEG", quality=80, optimize=True)
         data = buffer.getvalue()
-    dest.write_bytes(data)
+    temporary = dest.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_bytes(data)
+        temporary.replace(dest)
+    finally:
+        temporary.unlink(missing_ok=True)
     return data
 
 
-def list_folder_images(folder: str, query: str = "", limit: int = 400) -> dict[str, Any]:
+def list_folder_images(
+    folder: str, query: str = "", limit: int = 100, offset: int = 0, sort: str = "name",
+) -> dict[str, Any]:
     global _LAST_PICK_FOLDER
     category = resolve_pick_folder("", folder)
     if not category:
@@ -790,6 +876,10 @@ def list_folder_images(folder: str, query: str = "", limit: int = 400) -> dict[s
     needle = (query or "").strip().casefold()
     items: list[dict[str, str]] = []
     files = pending_files_in_category(category)
+    if sort in {"newest", "oldest"}:
+        files.sort(key=lambda p: (p.stat().st_mtime_ns, natural_sort_key(p.name)), reverse=sort == "newest")
+    elif sort == "name_desc":
+        files.reverse()
     for path in files:
         rel = input_relative(path, input_root)
         name = path.name
@@ -799,14 +889,20 @@ def list_folder_images(folder: str, query: str = "", limit: int = 400) -> dict[s
         prefix = category.replace("\\", "/") + "/"
         subpath = rel_posix[len(prefix) :] if rel_posix.startswith(prefix) else name
         items.append({"path": rel, "name": name, "subpath": subpath})
-        if len(items) >= max(1, int(limit)):
-            break
+    total = len(items)
+    offset = max(0, int(offset))
+    limit = max(1, min(2000, int(limit)))
+    page = items[offset:offset + limit]
     return {
         "ok": True,
         "folder": category,
-        "total": len(files),
-        "shown": len(items),
-        "items": items,
+        "total": total,
+        "pending_total": len(files),
+        "shown": len(page),
+        "offset": offset,
+        "limit": limit,
+        "has_more": offset + len(page) < total,
+        "items": page,
         "folders": list_pick_folders(),
     }
 
@@ -815,13 +911,15 @@ def resolve_pick_folder(
     current_path: str = "",
     folder: str = "",
 ) -> str:
-    """Resolve a locked category such as AI/portraits. Never the whole library root."""
+    """Resolve a category, or the library root for directly contained images."""
     cfg = load_settings()
     library = library_folder(cfg)
     explicit = (folder or "").replace("\\", "/").strip().strip("/")
+    if any(part == ".." for part in explicit.split("/")) or ":" in explicit:
+        return ""
     if explicit:
         if explicit.casefold() == library.casefold():
-            return ""
+            return library
         if not is_library_rel(explicit, library):
             explicit = f"{library}/{explicit}"
         return _category_of(explicit + "/x.png", cfg)
@@ -863,28 +961,28 @@ def random_pick_from_folder(
     if not logical_join(input_root, category).is_dir():
         return {"ok": False, "error": f"Folder not found: {category}"}
 
-    current_name = Path((current_path or "").replace("\\", "/")).name.casefold()
+    current_name = (current_path or "").replace("\\", "/").casefold()
     files = pending_files_in_category(category)
     if not files:
         return {"ok": False, "error": f"No pending images in {category} (_used is excluded)."}
 
     skipped = _RANDOM_SKIPPED.setdefault(category, set())
-    candidates = [path for path in files if path.name.casefold() not in skipped]
+    candidates = [path for path in files if input_relative(path, input_root).casefold() not in skipped]
     if skip_current and current_name:
-        narrowed = [path for path in candidates if path.name.casefold() != current_name]
+        narrowed = [path for path in candidates if input_relative(path, input_root).casefold() != current_name]
         if narrowed:
             candidates = narrowed
     if not candidates:
         skipped.clear()
         candidates = [
             path for path in files
-            if not skip_current or path.name.casefold() != current_name
+            if not skip_current or input_relative(path, input_root).casefold() != current_name
         ] or files
 
     import random
 
     chosen = random.choice(candidates)
-    skipped.add(chosen.name.casefold())
+    skipped.add(input_relative(chosen, input_root).casefold())
     _LAST_PICK_FOLDER = category
     rel = input_relative(chosen, input_root)
     remaining = max(0, len(files) - len(skipped))
@@ -1134,27 +1232,64 @@ def scan_existing_videos(
     }
 
 
-def _after_execute(executor: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+def _after_execute(
+    executor: Any, args: tuple[Any, ...], kwargs: dict[str, Any], execution_failed: bool = False,
+) -> None:
     """Record sources once ComfyUI reports a successful run.
 
     Arguments are read positionally or by name so the hook survives
     signature changes in PromptExecutor.
     """
+    prompt = args[0] if len(args) > 0 else kwargs.get("prompt")
+    prompt_id = args[1] if len(args) > 1 else kwargs.get("prompt_id", "")
+    extra_data = args[2] if len(args) > 2 else kwargs.get("extra_data")
+    extra_data = extra_data if isinstance(extra_data, dict) else {}
+    token = str(execution_control(extra_data).get("token") or "")
+    result = None
+    error = "Workflow failed or was interrupted; source remains pending."
     try:
-        if not getattr(executor, "success", False):
-            return
-        prompt = args[0] if len(args) > 0 else kwargs.get("prompt")
-        prompt_id = args[1] if len(args) > 1 else kwargs.get("prompt_id", "")
-        extra_data = args[2] if len(args) > 2 else kwargs.get("extra_data")
-        on_execution_success(
-            prompt,
-            str(prompt_id),
-            extra_data if isinstance(extra_data, dict) else {},
-            getattr(executor, "history_result", None),
-        )
+        if getattr(executor, "success", False) and not execution_failed:
+            result = on_execution_success(
+                prompt,
+                str(prompt_id),
+                extra_data,
+                getattr(executor, "history_result", None),
+            )
+            error = "No verified final video was recorded. Check source/output bindings and minimum video size."
+    except LedgerError as error:
+        print(f"[ComfyUI Image Ledger] Run not committed: {error}")
+        error_message = str(error)
     except Exception as error:
         print(f"[ComfyUI Image Ledger] Execution hook failed: {error}")
         traceback.print_exc()
+        error_message = str(error)
+    else:
+        error_message = error
+    if token:
+        committed = bool(result and result.get("marked"))
+        try:
+            run = _ledger().global_run(token)
+            if run and (not run["prompt_id"] or run["prompt_id"] == str(prompt_id)):
+                _ledger().update_global_run(
+                    token, "done" if committed else "failed", prompt_id=str(prompt_id),
+                    error="" if committed else error_message,
+                    output_path=str((result or {}).get("output_path") or ""),
+                )
+        except Exception:
+            traceback.print_exc()  # Ledger problems must never break ComfyUI's worker.
+
+
+def _before_execute(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+    extra = args[2] if len(args) > 2 else kwargs.get("extra_data")
+    token = str(execution_control(extra if isinstance(extra, dict) else {}).get("token") or "")
+    if token:
+        prompt_id = str(args[1] if len(args) > 1 else kwargs.get("prompt_id", ""))
+        run = _ledger().global_run(token)
+        if not run or run["state"] not in {"queued", "running"}:
+            return
+        if run["prompt_id"] and run["prompt_id"] != prompt_id:
+            return
+        _ledger().update_global_run(token, "running", prompt_id=prompt_id)
 
 
 def _wrap_execute() -> None:
@@ -1171,17 +1306,31 @@ def _wrap_execute() -> None:
 
         async def wrapped(self, *args, **kwargs):
             try:
-                return await original(self, *args, **kwargs)
+                _before_execute(args, kwargs)
+            except Exception:
+                traceback.print_exc()
+            completed = False
+            try:
+                result = await original(self, *args, **kwargs)
+                completed = True
+                return result
             finally:
-                _after_execute(self, args, kwargs)
+                _after_execute(self, args, kwargs, execution_failed=not completed)
 
     else:
 
         def wrapped(self, *args, **kwargs):
             try:
-                return original(self, *args, **kwargs)
+                _before_execute(args, kwargs)
+            except Exception:
+                traceback.print_exc()
+            completed = False
+            try:
+                result = original(self, *args, **kwargs)
+                completed = True
+                return result
             finally:
-                _after_execute(self, args, kwargs)
+                _after_execute(self, args, kwargs, execution_failed=not completed)
 
     wrapped._image_ledger_global = True  # type: ignore[attr-defined]
     setattr(executor, name, wrapped)
@@ -1194,7 +1343,8 @@ def _remember_pick_from_prompt(json_data):
         return json_data
     # Same source-node rules as tracking, so a last-frame or mask loader
     # listed first in the prompt is never remembered as the pick.
-    for ref in find_source_images_from_prompt(prompt):
+    control = execution_control(json_data.get("extra_data"))
+    for ref in find_source_images_from_prompt(prompt, str(control.get("source_node_id") or "")):
         if ref.class_type == "LoadImage":
             _CURRENT_PICK = ref.annotated
             break
@@ -1204,6 +1354,7 @@ def _remember_pick_from_prompt(json_data):
 def _wrap_loadimage_paths() -> None:
     """Let stock LoadImage open AI/category/1.png without copying into input root."""
     import folder_paths
+
     import nodes
 
     if not getattr(folder_paths.exists_annotated_filepath, "_image_ledger_global", False):

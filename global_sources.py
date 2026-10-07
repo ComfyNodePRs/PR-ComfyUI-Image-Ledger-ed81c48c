@@ -159,12 +159,13 @@ def image_input_from_node(node: dict[str, Any]) -> str:
     return ""
 
 
-def find_source_images_from_prompt(prompt: dict[str, Any] | None) -> list[SourceRef]:
+def find_source_images_from_prompt(
+    prompt: dict[str, Any] | None, source_node_id: str = ""
+) -> list[SourceRef]:
     """Pick the I2V source image(s) from a ComfyUI API prompt.
 
     Prefer explicitly titled first-frame / 源图 nodes. Never take Last-Frame,
-    masks, or output-folder loaders. If no primary title exists, take every
-    remaining LoadImage-like node.
+    masks, or output-folder loaders. Ambiguous graphs require explicit binding.
     """
     if not isinstance(prompt, dict):
         return []
@@ -193,7 +194,31 @@ def find_source_images_from_prompt(prompt: dict[str, Any] | None) -> list[Source
             )
         )
     primaries = [item for item in found if item.primary]
-    return primaries or found
+    if source_node_id:
+        return [item for item in found if item.node_id == str(source_node_id)]
+    candidates = primaries or found
+    return candidates if len(candidates) == 1 else []
+
+
+def source_reaches_output(prompt: dict[str, Any], source_id: str, output_id: str) -> bool:
+    """Follow API graph links, including intermediate nodes, to the selected writer."""
+    pending = [str(output_id)]
+    visited: set[str] = set()
+    while pending:
+        node_id = pending.pop()
+        if node_id == str(source_id):
+            return True
+        if node_id in visited:
+            continue
+        visited.add(node_id)
+        node = prompt.get(node_id, {})
+        for value in (node.get("inputs") or {}).values():
+            if (
+                isinstance(value, (list, tuple)) and len(value) == 2
+                and isinstance(value[1], int) and str(value[0]) in prompt
+            ):
+                pending.append(str(value[0]))
+    return False
 
 
 def path_has_skipped_dir(
@@ -358,6 +383,7 @@ def unique_path(path: Path) -> Path:
 def extract_video_outputs(
     history_result: dict[str, Any] | None,
     video_extensions: Iterable[str] = DEFAULT_VIDEO_EXTENSIONS,
+    output_node_id: str = "",
 ) -> list[dict[str, str]]:
     allowed = {
         ext.lower() if str(ext).startswith(".") else f".{str(ext).lower()}"
@@ -368,7 +394,9 @@ def extract_video_outputs(
     if not isinstance(outputs, dict):
         return found
     seen: set[tuple[str, str, str]] = set()
-    for node_out in outputs.values():
+    for node_id, node_out in outputs.items():
+        if output_node_id and str(node_id) != str(output_node_id):
+            continue
         if not isinstance(node_out, dict):
             continue
         for key in ("gifs", "videos", "images", "files"):
@@ -449,16 +477,28 @@ def iter_library_images(
         return []
     skipped = {str(name).casefold() for name in skip_dir_names if str(name).strip()}
     files: list[Path] = []
-    for path in root.rglob("*"):
-        if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS:
-            continue
+    stack = [(root, frozenset())]
+    while stack:
+        directory, ancestors = stack.pop()
         try:
-            rel_parts = path.relative_to(root).parts
-        except ValueError:
+            real = directory.resolve()
+            if real in ancestors:
+                continue  # Directory links are supported, including safe cycle prevention.
+            descendants = ancestors | {real}
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.name.startswith("."):
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=True):
+                            if entry.name.casefold() not in skipped:
+                                stack.append((Path(entry.path), descendants))
+                        elif entry.is_file(follow_symlinks=True) and Path(entry.name).suffix.lower() in IMAGE_EXTENSIONS:
+                            files.append(Path(entry.path))
+                    except OSError:
+                        continue
+        except OSError:
             continue
-        if any(part.casefold() in skipped for part in rel_parts[:-1]):
-            continue
-        files.append(path)
     return files
 
 

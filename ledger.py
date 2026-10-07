@@ -11,8 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Iterator, Sequence
 
-
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_EXTENSIONS = (
     ".png",
     ".jpg",
@@ -159,6 +158,24 @@ class Ledger:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS global_runs (
+                    token TEXT PRIMARY KEY,
+                    sha256 TEXT NOT NULL,
+                    source_path TEXT NOT NULL,
+                    source_node_id TEXT NOT NULL,
+                    output_node_id TEXT NOT NULL DEFAULT '',
+                    prompt_id TEXT NOT NULL DEFAULT '',
+                    session_id TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    lease_until REAL NOT NULL,
+                    completed_at REAL,
+                    output_path TEXT NOT NULL DEFAULT '',
+                    error TEXT NOT NULL DEFAULT ''
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_global_runs_active_hash
+                    ON global_runs(sha256) WHERE state IN ('queued', 'running');
 
                 CREATE TABLE IF NOT EXISTS campaigns (
                     campaign TEXT PRIMARY KEY,
@@ -1484,6 +1501,147 @@ class Ledger:
             connection.commit()
         return digest
 
+    def hash_files_cached(self, paths: Iterable[Path]) -> list[tuple[Path, str]]:
+        """Hash a library with one connection; unchanged files reuse their digest."""
+        result: list[tuple[Path, str]] = []
+        updates = []
+        with self._connection() as connection:
+            for path in paths:
+                try:
+                    stat = path.stat()
+                    absolute = os.path.abspath(str(path))
+                    row = connection.execute(
+                        "SELECT size_bytes, mtime_ns, sha256 FROM file_cache "
+                        "WHERE source_root='__abs__' AND rel_path=?", (absolute,)
+                    ).fetchone()
+                    if row and row["size_bytes"] == stat.st_size and row["mtime_ns"] == stat.st_mtime_ns:
+                        digest = str(row["sha256"])
+                    else:
+                        digest = sha256_file(path)
+                        after = path.stat()
+                        if (stat.st_size, stat.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                            continue  # A writer is still changing this source; scan it next time.
+                        updates.append((absolute, stat.st_size, stat.st_mtime_ns, digest, _now()))
+                    result.append((path, digest))
+                except OSError:
+                    continue  # Missing/unreadable files cannot be selected.
+            if updates:
+                self._begin(connection)
+                connection.executemany(
+                    "INSERT INTO file_cache(source_root, rel_path, size_bytes, mtime_ns, sha256, last_seen_at) "
+                    "VALUES('__abs__', ?, ?, ?, ?, ?) ON CONFLICT(source_root, rel_path) DO UPDATE SET "
+                    "size_bytes=excluded.size_bytes, mtime_ns=excluded.mtime_ns, "
+                    "sha256=excluded.sha256, last_seen_at=excluded.last_seen_at", updates
+                )
+                connection.commit()
+        return result
+
+    def _recover_global_runs(self, connection: sqlite3.Connection) -> None:
+        connection.execute(
+            "UPDATE global_runs SET state='interrupted', completed_at=?, "
+            "error='Reservation interrupted by restart or lease expiry.' "
+            "WHERE state IN ('queued', 'running') AND (session_id<>? OR lease_until<=?)",
+            (_now(), self.session_id, _now()),
+        )
+
+    def reserve_global_source(
+        self, source_path: str, digest: str, source_node_id: str,
+        output_node_id: str = "", allow_done: bool = False,
+    ) -> dict[str, object]:
+        with self._connection() as connection:
+            self._begin(connection)
+            self._recover_global_runs(connection)
+            done = connection.execute(
+                "SELECT 1 FROM items WHERE campaign='__global__' AND sha256=? AND state='done'",
+                (digest,),
+            ).fetchone()
+            if done and not allow_done:
+                connection.commit()
+                raise LedgerError("This image is already completed. Use Rerun to process it again.")
+            token = uuid.uuid4().hex
+            try:
+                connection.execute(
+                    "INSERT INTO global_runs(token, sha256, source_path, source_node_id, "
+                    "output_node_id, session_id, state, created_at, lease_until) "
+                    "VALUES(?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
+                    (token, digest, source_path, source_node_id, output_node_id,
+                     self.session_id, _now(), _now() + 24 * 3600),
+                )
+            except sqlite3.IntegrityError as error:
+                raise LedgerError("This image is already reserved by another queued run.") from error
+            connection.commit()
+        return self.global_run(token) or {}
+
+    def global_run(self, token: str) -> dict[str, object] | None:
+        with self._connection() as connection:
+            self._recover_global_runs(connection)
+            row = connection.execute("SELECT * FROM global_runs WHERE token=?", (token,)).fetchone()
+        return dict(row) if row else None
+
+    def active_global_hashes(self) -> set[str]:
+        with self._connection() as connection:
+            self._recover_global_runs(connection)
+            rows = connection.execute(
+                "SELECT sha256 FROM global_runs WHERE state IN ('queued', 'running')"
+            ).fetchall()
+        return {str(row["sha256"]) for row in rows}
+
+    def update_global_run(
+        self, token: str, state: str, *, prompt_id: str = "", error: str = "",
+        output_path: str = "",
+    ) -> bool:
+        if state not in {"queued", "running", "done", "failed", "interrupted"}:
+            raise ValueError("Invalid run state")
+        with self._connection() as connection:
+            changed = connection.execute(
+                "UPDATE global_runs SET state=?, prompt_id=CASE WHEN ?<>'' THEN ? ELSE prompt_id END, "
+                "error=?, output_path=?, completed_at=? WHERE token=? AND state IN ('queued', 'running')",
+                (state, prompt_id, prompt_id, error[:4000], output_path,
+                 None if state in {"queued", "running"} else _now(), token),
+            ).rowcount
+        return changed == 1
+
+    def bind_global_prompt(self, token: str, prompt_id: str) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                "UPDATE global_runs SET prompt_id=? WHERE token=? AND (prompt_id='' OR prompt_id=?)",
+                (prompt_id, token, prompt_id),
+            )
+
+    def global_history(self, limit: int = 50, offset: int = 0, query: str = "") -> dict[str, object]:
+        """Paged source/output associations, keeping every rerun visible."""
+        needle = f"%{query.strip()}%"
+        where = "e.campaign='__global__' AND (e.rel_path LIKE ? OR e.workflow_name LIKE ?)"
+        with self._connection() as connection:
+            total = connection.execute(
+                f"SELECT COUNT(*) FROM global_events e WHERE {where}", (needle, needle)
+            ).fetchone()[0]
+            rows = connection.execute(
+                f"SELECT e.*, i.state FROM global_events e LEFT JOIN items i "
+                f"ON i.campaign=e.campaign AND i.sha256=e.sha256 WHERE {where} "
+                "ORDER BY e.id DESC LIMIT ? OFFSET ?",
+                (needle, needle, max(1, min(200, limit)), max(0, offset)),
+            ).fetchall()
+        return {"total": total, "items": [dict(row) for row in rows]}
+
+    def reset_global_source(self, digest: str) -> bool:
+        """Reset tracking without moving or deleting any source or generated video."""
+        with self._connection() as connection:
+            self._begin(connection)
+            self._recover_global_runs(connection)
+            active = connection.execute(
+                "SELECT 1 FROM global_runs WHERE sha256=? AND state IN ('queued', 'running')", (digest,)
+            ).fetchone()
+            if active:
+                raise LedgerError("Wait for this image's active run before resetting its status.")
+            changed = connection.execute(
+                "UPDATE items SET state='pending', completed_at=NULL, output_path=NULL, updated_at=? "
+                "WHERE campaign='__global__' AND sha256=?", (_now(), digest)
+            ).rowcount
+            self._bump_revision(connection)
+            connection.commit()
+        return changed == 1
+
     def ensure_campaign(self, campaign: str, source_root: str = "") -> None:
         campaign = campaign.strip()
         if not campaign:
@@ -1710,44 +1868,29 @@ class Ledger:
             rel = str(row["rel_path"] or "").replace("\\", "/").strip("/")
             if rel:
                 paths.add(rel)
-                paths.add(Path(rel).name)
         for row in moved:
             for key in ("rel_path", "moved_to"):
                 rel = str(row[key] or "").replace("\\", "/").strip("/")
                 if rel:
                     paths.add(rel)
-                    paths.add(Path(rel).name)
         return sorted(paths)
 
     def is_used_rel(self, campaign: str, relative: str) -> bool:
         rel = str(relative or "").replace("\\", "/").strip("/")
         if not rel:
             return False
-        name = Path(rel).name.casefold()
         with self._connection() as connection:
             row = connection.execute(
                 """
                 SELECT 1 FROM items
                 WHERE campaign=? AND state='done'
-                  AND (
-                    replace(rel_path, '\\', '/') = ?
-                    OR lower(rel_path) LIKE ?
-                  )
+                  AND lower(replace(rel_path, '\\', '/')) = ?
                 LIMIT 1
                 """,
-                (campaign, rel, f"%/{name}" if name else rel),
+                (campaign, rel.casefold()),
             ).fetchone()
             if row:
                 return True
-            if name:
-                row = connection.execute(
-                    """
-                    SELECT rel_path FROM items
-                    WHERE campaign=? AND state='done'
-                    """,
-                    (campaign,),
-                ).fetchall()
-                return any(Path(str(item["rel_path"])).name.casefold() == name for item in row)
         return False
 
     def last_global_event(self, campaign: str) -> dict[str, object] | None:

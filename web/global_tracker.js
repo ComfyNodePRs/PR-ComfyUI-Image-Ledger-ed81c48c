@@ -1,9 +1,10 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
+import { BatchRunner, chooseSource, sourceReachesOutput } from "./ledger_core.js";
+import { element, dialog, gallery, history } from "./ledger_views.js";
 
-const STYLE_ID = "image_ledger-global-tracker-style-v5";
+const STYLE_ID = "image_ledger-global-tracker-style-v6";
 const PANEL_ID = "image_ledger-global-tracker-panel";
-const GALLERY_ID = "image_ledger-global-gallery";
 const SETTING_ENABLED = "ImageLedger.GlobalTracker.Enabled";
 const SETTING_MOVE = "ImageLedger.GlobalTracker.AutoMove";
 const SETTING_HIDE = "ImageLedger.GlobalTracker.HideUsed";
@@ -15,6 +16,10 @@ let lastSettings = null;
 let lastPick = null;
 let lastUsedPath = "";
 let folderOptions = [];
+const selectedImages = new Set();
+let originalQueuePrompt = null;
+let batchPreparing = false;
+const videoWriterTypes = new Set(["SaveVideo", "VHS_VideoCombine"]);
 const FOLDER_KEY = "image_ledger.global.pickFolder";
 const COLLAPSED_KEY = "image_ledger.global.collapsed";
 const IS_ZH = String(navigator.language || "").toLowerCase().startsWith("zh");
@@ -53,7 +58,7 @@ function setSelectedFolder(folder) {
 }
 
 function ensureStyle() {
-  for (const id of ["image_ledger-global-tracker-style", "image_ledger-global-tracker-style-v4"]) {
+  for (const id of ["image_ledger-global-tracker-style", "image_ledger-global-tracker-style-v4", "image_ledger-global-tracker-style-v5"]) {
     document.getElementById(id)?.remove();
   }
   if (document.getElementById(STYLE_ID)) return;
@@ -155,100 +160,6 @@ function ensureStyle() {
       color: #9cc7df;
       font-size: 11px;
     }
-    #${GALLERY_ID} {
-      position: fixed;
-      inset: 0;
-      z-index: 2000;
-      display: none;
-      background: rgba(4, 8, 14, .92);
-      color: #e8f6ff;
-      font: 13px/1.4 system-ui, sans-serif;
-    }
-    #${GALLERY_ID}[data-open="1"] { display: flex; flex-direction: column; }
-    #${GALLERY_ID} .image_ledger-gal-bar {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      padding: 10px 16px;
-      border-bottom: 1px solid rgba(126, 212, 255, .25);
-    }
-    #${GALLERY_ID} .image_ledger-gal-bar strong { color: #7ed4ff; font-size: 16px; }
-    #${GALLERY_ID} .image_ledger-gal-bar span { color: #9cc7df; }
-    #${GALLERY_ID} .image_ledger-gal-bar button { margin-left: auto; }
-    #${GALLERY_ID} .image_ledger-gal-body {
-      flex: 1;
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(300px, 36vw);
-      min-height: 0;
-    }
-    #${GALLERY_ID} .image_ledger-gal-grid {
-      overflow: auto;
-      padding: 12px;
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-      gap: 12px;
-      align-content: start;
-      min-width: 0;
-    }
-    #${GALLERY_ID} .image_ledger-gal-card {
-      appearance: none;
-      box-sizing: border-box;
-      width: 100%;
-      min-width: 0;
-      aspect-ratio: 1 / 1;
-      border: 2px solid transparent;
-      border-radius: 10px;
-      background: #111;
-      padding: 0;
-      margin: 0;
-      overflow: hidden;
-      cursor: pointer;
-    }
-    #${GALLERY_ID} .image_ledger-gal-card[data-active="1"] {
-      border-color: #7ed4ff;
-      box-shadow: 0 0 0 2px rgba(126, 212, 255, .35);
-    }
-    #${GALLERY_ID} .image_ledger-gal-card img {
-      display: block;
-      width: 100%;
-      height: 100%;
-      object-fit: contain;
-      object-position: center;
-      background: #111;
-    }
-    #${GALLERY_ID} .image_ledger-gal-detail {
-      border-left: 1px solid rgba(126, 212, 255, .2);
-      padding: 12px;
-      overflow: auto;
-      background: rgba(8, 14, 22, .9);
-    }
-    #${GALLERY_ID} .image_ledger-gal-detail img {
-      width: 100%;
-      max-height: calc(100vh - 180px);
-      object-fit: contain;
-      background: #000;
-      border-radius: 8px;
-    }
-    #${GALLERY_ID} .image_ledger-gal-detail p {
-      margin: 8px 0;
-      color: #9cc7df;
-      word-break: break-all;
-    }
-    #${GALLERY_ID} .image_ledger-gal-bar button,
-    #${GALLERY_ID} .image_ledger-gal-detail button {
-      appearance: none;
-      border: 1px solid rgba(126, 212, 255, .4);
-      border-radius: 8px;
-      background: rgba(20, 40, 60, .95);
-      color: #cfe9ff;
-      font: 600 13px/1.2 system-ui, sans-serif;
-      padding: 8px 12px;
-      cursor: pointer;
-    }
-    #${GALLERY_ID} button[data-primary="1"] {
-      background: rgba(28, 120, 200, .95);
-      color: #fff;
-    }
     #${PANEL_ID} .image_ledger-folder-row select {
       width: 100%;
       border: 1px solid rgba(126, 212, 255, .4);
@@ -258,12 +169,59 @@ function ensureStyle() {
       font: 12px/1.3 system-ui, sans-serif;
       padding: 6px 8px;
     }
+    #${PANEL_ID} { max-height: calc(100vh - 40px); overflow-y: auto; width: min(380px, calc(100vw - 32px)); }
+    #${PANEL_ID}[data-collapsed="1"] .ledger-batch-controls { display: none; }
+    #${PANEL_ID} .ledger-batch-controls { border-top: 1px solid #294258; margin-top: 10px; padding-top: 8px; }
+    #${PANEL_ID} .ledger-batch-controls label { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 8px 0; }
+    #${PANEL_ID} input, #${PANEL_ID} select { color: #e8f6ff; background: #101a24; border: 1px solid #36546b; border-radius: 6px; padding: 5px; }
+    #${PANEL_ID} input[type=number] { width: 70px; }
+    #${PANEL_ID} button:disabled, .image-ledger-dialog button:disabled { opacity: .45; cursor: default; }
+    .image-ledger-dialog { color: #e5eff7; background: #0d1722; border: 1px solid #35516a; border-radius: 14px; padding: 0; width: min(1280px, 94vw); max-width: 94vw; height: min(900px, 92vh); max-height: 92vh; font: 14px/1.5 system-ui, sans-serif; }
+    .image-ledger-dialog::backdrop { background: rgba(0,0,0,.65); }
+    .image-ledger-dialog header { display: flex; align-items: center; justify-content: space-between; padding: 12px 20px; border-bottom: 1px solid #294258; }
+    .image-ledger-dialog h2 { font-size: 18px; margin: 0; }
+    .ledger-dialog-body { padding: 16px 20px; height: calc(100% - 64px); overflow-y: auto; box-sizing: border-box; }
+    .image-ledger-dialog button, .image-ledger-dialog input, .image-ledger-dialog select { color: #e5eff7; background: #172b3c; border: 1px solid #38566e; border-radius: 7px; padding: 8px 10px; font: inherit; }
+    .image-ledger-dialog button { cursor: pointer; }
+    .image-ledger-dialog [data-primary="1"] { background: #126ab4; }
+    .image-ledger-dialog button:focus-visible, .image-ledger-dialog input:focus-visible, .image-ledger-dialog select:focus-visible { outline: 2px solid #80caff; outline-offset: 2px; }
+    .ledger-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }
+    .ledger-toolbar input[type=search] { flex: 1; min-width: 180px; }
+    .ledger-toolbar span { color: #a4bfd3; }
+    .ledger-gallery-layout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 16px; }
+    .ledger-gallery-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); align-content: start; gap: 12px; }
+    .ledger-image-card { border: 1px solid #294258; border-radius: 9px; overflow: hidden; background: #101e2b; }
+    .ledger-image-card[data-active=true] { outline: 2px solid #80caff; }
+    .image-ledger-dialog .ledger-image-preview { width: 100%; padding: 0; border: 0; border-radius: 0; }
+    .ledger-image-preview img { display: block; width: 100%; height: 160px; object-fit: contain; background: #080e16; }
+    .ledger-image-card label { display: flex; align-items: center; gap: 6px; padding: 8px; font-size: 12px; }
+    .ledger-image-card span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ledger-gallery-detail { position: sticky; top: 0; align-self: start; }
+    .ledger-gallery-detail img { width: 100%; max-height: 55vh; object-fit: contain; background: #080e16; border-radius: 8px; }
+    .ledger-gallery-detail p { overflow-wrap: anywhere; }
+    .ledger-history-list { display: grid; gap: 14px; }
+    .ledger-history-row { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 16px; border: 1px solid #294258; border-radius: 10px; padding: 14px; }
+    .ledger-history-row > img { width: 120px; height: 120px; object-fit: contain; }
+    .ledger-history-row > div { grid-column: 2; overflow-wrap: anywhere; }
+    .ledger-history-row video { display: block; max-width: 100%; max-height: 260px; margin-bottom: 12px; }
+    .ledger-history-row button { margin-right: 8px; }
+    .ledger-setup { max-width: 680px; margin: 0 auto; }
+    .ledger-setup label { display: grid; gap: 8px; margin: 18px 0; }
+    .ledger-setup small { color: #a4bfd3; }
+    .ledger-setup output { display: block; white-space: pre-wrap; padding: 12px; background: #101e2b; border-radius: 8px; margin-top: 14px; }
+    @media (max-width: 760px) {
+      .ledger-gallery-layout { grid-template-columns: 1fr; }
+      .ledger-gallery-detail { position: static; order: -1; }
+      .ledger-gallery-detail img { max-height: 200px; }
+      .ledger-history-row { grid-template-columns: 70px minmax(0, 1fr); gap: 10px; }
+      .ledger-history-row > img { width: 70px; height: 70px; }
+    }
   `;
   document.head.appendChild(style);
 }
 
 async function fetchJson(url, options) {
-  const response = await api.fetchApi(url, options);
+  const response = await api.fetchApi(url, { cache: "no-store", ...options });
   const data = await response.json();
   if (!response.ok || data?.ok === false) {
     throw new Error(data?.error || `HTTP ${response.status}`);
@@ -277,21 +235,14 @@ function applyUsedList(used) {
     const rel = String(item || "").replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
     if (!rel) continue;
     usedSet.add(rel);
-    usedSet.add(rel.toLowerCase());
-    const name = rel.split("/").pop();
-    if (name) {
-      usedSet.add(name);
-      usedSet.add(name.toLowerCase());
-    }
   }
 }
 
 function isUsedName(value) {
   const rel = String(value || "").replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
   if (!rel) return false;
-  if (usedSet.has(rel) || usedSet.has(rel.toLowerCase())) return true;
-  const name = rel.split("/").pop();
-  return !!(name && (usedSet.has(name) || usedSet.has(name.toLowerCase())));
+  if (usedSet.has(rel)) return true;
+  return false;
 }
 
 function sourceLoaders() {
@@ -304,20 +255,41 @@ function sourceLoaders() {
   });
 }
 
-const PRIMARY_TITLE_RE = /first-frame-image|first-frame|first frame|首帧|选择源图|源图|原图/i;
 const SKIP_TITLE_RE = /last-frame-image|last-frame|last frame|末帧|尾帧|end-frame|end frame|mask|遮罩/i;
 
 function pickSourceNode() {
-  const loaders = sourceLoaders().filter((node) => !SKIP_TITLE_RE.test(String(node.title || "")));
-  const scored = loaders.map((node) => {
-    const title = String(node.title || "");
-    let score = 0;
-    if (PRIMARY_TITLE_RE.test(title)) score += 10;
-    if (node.mode === 0) score += 1;
-    return { node, score };
-  });
-  scored.sort((a, b) => b.score - a.score);
-  return scored[0]?.node || null;
+  return chooseSource(sourceLoaders(), workflowBindings().source_node_id);
+}
+
+function workflowBindings() {
+  return app.graph?.extra?.image_ledger || {};
+}
+
+function saveBindings(binding) {
+  if (!app.graph) return;
+  app.graph.extra = app.graph.extra || {};
+  app.graph.extra.image_ledger = { ...workflowBindings(), ...binding };
+  app.graph.setDirtyCanvas?.(true, true);
+}
+
+function bindingsForPrompt(data, strict = true) {
+  const binding = data.workflow?.extra?.image_ledger || workflowBindings();
+  const nodes = (data.workflow?.nodes || []).map((node) => ({
+    ...node, comfyClass: node.type, title: node.title || node.type,
+  }));
+  const source = chooseSource(nodes.length ? nodes : sourceLoaders(), binding.source_node_id);
+  if (!source || !data.output?.[String(source.id)]) {
+    if (strict) throw new Error(t("Choose a source node in Setup; this workflow is ambiguous or the node is inactive.", "请在「设置与检查」里指定源图节点；当前工作流有歧义或节点未启用。"));
+    return null;
+  }
+  const writers = Object.entries(data.output).filter(([id, node]) =>
+    videoWriterTypes.has(node.class_type) && sourceReachesOutput(data.output, source.id, id));
+  const outputId = binding.output_node_id || (writers.length === 1 ? writers[0][0] : "");
+  if (!outputId || !data.output[outputId] || !sourceReachesOutput(data.output, source.id, outputId)) {
+    if (strict) throw new Error(t("Choose the final video writer in Setup and connect it to the source image.", "请在「设置与检查」里指定最终视频保存节点，并确保它连接到源图。"));
+    return null;
+  }
+  return { source_node_id: String(source.id), output_node_id: String(outputId) };
 }
 
 function imageWidget(node) {
@@ -385,6 +357,7 @@ async function refreshStatus() {
   lastStatus = data.status || {};
   lastSettings = data.settings || lastSettings;
   applyUsedList(data.used || []);
+  sourceLoaders().forEach(decorateLoadImageWidgets);
   if (!lastUsedPath && data.recent?.[0]) rememberUsedPath(data.recent[0]);
   renderPanel(data);
   if (lastPick) showPreview(lastPick);
@@ -514,128 +487,74 @@ function pickFromList(item) {
   toast(t(`Selected ${item.path}. Run it when ready.`, `已指定 ${item.path}，点「用这张跑」`));
 }
 
-function onGalleryKey(event) {
-  if (event.key !== "Escape") return;
-  event.stopPropagation();
-  closeGallery();
-}
-
-function closeGallery() {
-  document.getElementById(GALLERY_ID)?.remove();
-  document.removeEventListener("keydown", onGalleryKey, true);
-}
-
-function selectGalleryItem(item, card, gal) {
-  pickFromList(item);
-  gal.querySelectorAll("[data-card]").forEach((el) => {
-    el.style.outline = el === card ? "3px solid #7ed4ff" : "none";
-  });
-  const big = gal.querySelector("[data-role=big]");
-  const path = gal.querySelector("[data-role=path]");
-  if (big) {
-    big.src = thumbUrl(item.path, 1280);
-    big.style.cssText = "width:100%;max-height:calc(100vh - 160px);object-fit:contain;background:#000;border-radius:8px;display:block;";
-  }
-  if (path) path.textContent = item.path;
-}
-
 async function openGallery() {
   const folder = selectedFolder();
-  if (!folder) throw new Error(t("Select a category folder first.", "请先选择分类文件夹。"));
-  closeGallery();
+  if (!folder) throw new Error(t("Select a category first.", "请先选择分类。"));
+  return gallery({ folder, t, fetchJson, thumbUrl, selected: selectedImages,
+    onPick: pickFromList, onRun: runImage, onBatch: startBatch });
+}
 
-  const gal = document.createElement("div");
-  gal.id = GALLERY_ID;
-  gal.style.cssText = "position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483646;display:flex;flex-direction:column;background:#070b10;";
-
-  const bar = document.createElement("div");
-  bar.style.cssText = "display:flex;align-items:center;gap:12px;padding:10px 16px;background:#101820;color:#d9efff;flex:0 0 auto;";
-  const title = document.createElement("div");
-  title.style.cssText = "font:700 16px/1.2 system-ui,sans-serif;color:#7ed4ff;";
-  title.textContent = folder;
-  const count = document.createElement("div");
-  count.style.cssText = "color:#9cc7df;font:13px system-ui,sans-serif;";
-  count.textContent = t("Loading…", "加载中…");
-  const closeBtn = document.createElement("div");
-  closeBtn.textContent = t("Close (Esc)", "关闭 (Esc)");
-  closeBtn.style.cssText = "margin-left:auto;padding:8px 14px;background:#1c3c5c;color:#fff;border-radius:8px;cursor:pointer;font:600 13px system-ui,sans-serif;";
-  closeBtn.addEventListener("click", closeGallery);
-  bar.append(title, count, closeBtn);
-
-  const body = document.createElement("div");
-  body.style.cssText = "flex:1;display:flex;min-height:0;min-width:0;";
-
-  const grid = document.createElement("div");
-  grid.style.cssText = "flex:1;min-width:0;overflow:auto;padding:16px;display:flex;flex-wrap:wrap;gap:12px;align-content:start;";
-
-  const detail = document.createElement("div");
-  detail.style.cssText = "flex:0 0 380px;width:380px;padding:12px;background:#0c1218;border-left:1px solid #234;overflow:auto;";
-  const big = document.createElement("img");
-  big.setAttribute("data-role", "big");
-  big.alt = t("Large preview", "大图预览");
-  big.style.cssText = "width:100%;max-height:calc(100vh - 160px);object-fit:contain;background:#000;border-radius:8px;display:block;min-height:240px;";
-  const pathLine = document.createElement("div");
-  pathLine.setAttribute("data-role", "path");
-  pathLine.style.cssText = "margin:10px 0;color:#9cc7df;word-break:break-all;font:12px/1.4 ui-monospace,Consolas,monospace;";
-  pathLine.textContent = t("Select a thumbnail, then use this image.", "点缩略图看完整大图，再点「用这张」");
-  const useBtn = document.createElement("div");
-  useBtn.textContent = t("Use this image", "用这张");
-  useBtn.style.cssText = "padding:10px 16px;background:#1c78c8;color:#fff;border-radius:8px;cursor:pointer;font:700 14px system-ui,sans-serif;display:inline-block;";
-  useBtn.addEventListener("click", async () => {
-    if (!lastPick?.selected) {
-      toast(t("Select an image first.", "先点一张图"), "error");
-      return;
-    }
-    closeGallery();
-    showPreview(lastPick);
-    try {
-      await runPicked();
-    } catch (error) {
-      toast(String(error.message || error), "error");
-    }
+async function openHistory() {
+  return history({ t, fetchJson, thumbUrl,
+    videoUrl: (path) => api.apiURL(`/image_ledger/global/video?${new URLSearchParams({ path })}`),
+    onRun: runImage,
+    onReset: async (sha256) => {
+      await fetchJson("/image_ledger/global/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sha256 }) });
+      await refreshStatus();
+      toast(t("Completed status cleared. Archived files stay in their current folder; use Rerun from history.", "完成标记已清除。已归档文件仍在原目录，可从历史记录重跑。"));
+    },
   });
-  detail.append(big, pathLine, useBtn);
+}
 
-  body.append(grid, detail);
-  gal.append(bar, body);
-  document.body.appendChild(gal);
-  document.addEventListener("keydown", onGalleryKey, true);
-
-  const params = new URLSearchParams({ folder, limit: "2000" });
-  let data;
-  try {
-    data = await fetchJson(`/image_ledger/global/list_folder?${params}`);
-  } catch (error) {
-    count.textContent = "";
-    grid.textContent = t(`Load failed: ${error.message || error}`, `加载失败：${error.message || error}`);
-    return;
+async function openSetup() {
+  const { body } = dialog(t("Set up Image Ledger", "设置原图台账"), t);
+  const form = element("form", "", { className: "ledger-setup" });
+  const libraryLabel = element("label", t("1. Source library (relative to ComfyUI/input)", "1. 原图库（相对于 ComfyUI/input）"));
+  const library = element("input", "", { type: "text", required: "", placeholder: "AI", "aria-label": t("Library folder", "图库目录") });
+  library.value = app.ui.settings.getSettingValue(SETTING_LIBRARY, "AI");
+  libraryLabel.append(library, element("small", t("Images can be directly in this folder or grouped in subfolders. A directory link here can point to another drive.", "图片可以直接放在此目录，也可以用子目录分类。跨磁盘图库可通过 input 下的目录链接接入。")));
+  const sourceLabel = element("label", t("2. Source LoadImage node", "2. 源图 LoadImage 节点"));
+  const source = element("select", "", { "aria-label": t("Source node", "源图节点") });
+  source.append(element("option", t("Auto (only when unambiguous)", "自动（仅在没有歧义时）"), { value: "" }));
+  for (const node of sourceLoaders().filter((node) => !SKIP_TITLE_RE.test(node.title || ""))) {
+    source.append(element("option", `#${node.id} · ${node.title || "LoadImage"}`, { value: node.id }));
   }
-  const items = data.items || [];
-  count.textContent = t(`${items.length} pending (completed images excluded)`, `${items.length} 张待选（已排除跑过的原图）`);
-  if (!items.length) {
-    grid.textContent = t("No pending images in this category.", "这个分类没有待选原图");
-    return;
+  source.value = workflowBindings().source_node_id || "";
+  sourceLabel.append(source);
+  const outputLabel = element("label", t("3. Final video writer", "3. 最终视频保存节点"));
+  const output = element("select", "", { "aria-label": t("Final video writer", "最终视频保存节点") });
+  output.append(element("option", t("Auto (one connected video writer)", "自动（唯一且已连接的视频保存节点）"), { value: "" }));
+  for (const node of app.graph?._nodes || []) {
+    if (videoWriterTypes.has(node.comfyClass || node.type) && ![2, 4].includes(node.mode)) {
+      output.append(element("option", `#${node.id} · ${node.title || node.type}`, { value: node.id }));
+    }
   }
-  for (const item of items) {
-    const card = document.createElement("div");
-    card.setAttribute("data-card", "1");
-    card.title = item.path;
-    card.style.cssText = "width:220px;height:220px;flex:0 0 220px;background:#111;border-radius:10px;overflow:hidden;cursor:pointer;box-sizing:border-box;";
-    const img = document.createElement("img");
-    img.loading = "lazy";
-    img.alt = item.name;
-    img.style.cssText = "width:220px;height:220px;object-fit:contain;display:block;background:#111;";
-    img.src = thumbUrl(item.path, 440);
-    img.onerror = () => {
-      img.replaceWith(Object.assign(document.createElement("div"), {
-        textContent: t("Preview failed", "预览失败"),
-        style: "width:220px;height:220px;display:flex;align-items:center;justify-content:center;color:#888;font:12px system-ui",
-      }));
-    };
-    card.appendChild(img);
-    card.addEventListener("click", () => selectGalleryItem(item, card, gal));
-    grid.appendChild(card);
-  }
+  output.value = workflowBindings().output_node_id || "";
+  outputLabel.append(output, element("small", t("Bindings belong to this workflow and are saved with its JSON.", "节点绑定属于当前工作流，会随工作流 JSON 保存。")));
+  const save = element("button", t("Save & check", "保存并检查"), { type: "submit", "data-primary": "1" });
+  const result = element("output", t("After saving, choose a category and run one image before starting a batch.", "保存后选择分类，先运行一张，再开始批量任务。"), { "aria-live": "polite" });
+  form.append(libraryLabel, sourceLabel, outputLabel, save, result);
+  body.append(form);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    save.disabled = true;
+    try {
+      const value = library.value.trim().replaceAll("\\", "/");
+      if (!value || value.startsWith("/") || value.includes(":") || value.split("/").includes("..")) {
+        throw new Error(t("Use an input-relative folder, for example AI or Pictures/AI.", "请输入 input 下的相对目录，例如 AI 或 Pictures/AI。"));
+      }
+      saveBindings({ source_node_id: source.value, output_node_id: output.value });
+      await app.ui.settings.setSettingValue(SETTING_LIBRARY, value);
+      await syncSettingsToBackend();
+      const status = await refreshStatus();
+      const prompt = await snapshotPrompt();
+      const binding = prompt.workflow.extra.image_ledger;
+      const total = (status.folders || []).reduce((sum, folder) => sum + Number(folder.pending), 0);
+      result.textContent = t(`Saved. Source #${binding.source_node_id} → video writer #${binding.output_node_id}. ${total} pending selections across ${status.folders.length} categories.`, `已保存。源图 #${binding.source_node_id} → 视频保存 #${binding.output_node_id}。${status.folders.length} 个分类共 ${total} 个待处理选项。`);
+      if (!status.folders.length) result.textContent += t("\nNo images found. Put images in the chosen folder and refresh.", "\n尚未发现图片，请在所选目录放入图片后刷新。");
+    } catch (error) { result.textContent = String(error.message || error); }
+    finally { save.disabled = false; }
+  });
 }
 
 function fillFolderSelect(folders, preferred) {
@@ -652,7 +571,8 @@ function fillFolderSelect(folders, preferred) {
   for (const item of folderOptions) {
     const option = document.createElement("option");
     option.value = item.path;
-    option.textContent = t(`${item.name} (${item.pending} pending)`, `${item.name}（${item.pending} 张待抽）`);
+    const name = item.root ? t("Library root", "图库根目录") : item.name;
+    option.textContent = t(`${name} (${item.pending} pending)`, `${name}（${item.pending} 张待抽）`);
     select.appendChild(option);
   }
   if (want && [...select.options].some((opt) => opt.value === want)) {
@@ -678,50 +598,166 @@ async function applyPickedToLoader(path) {
   app.graph?.setDirtyCanvas?.(true, true);
 }
 
-async function queueCurrentPrompt() {
-  if (typeof app.queuePrompt === "function") {
-    await app.queuePrompt(0);
-    return;
+async function snapshotPrompt() {
+  if (typeof app.graphToPrompt !== "function") throw new Error(t("This ComfyUI frontend cannot serialize the workflow.", "当前 ComfyUI 前端无法导出工作流，请更新前端。"));
+  const data = structuredClone(await app.graphToPrompt());
+  const binding = bindingsForPrompt(data);
+  data.workflow.extra = { ...data.workflow.extra, image_ledger: binding };
+  delete data.workflow.extra.image_ledger_run;
+  return data;
+}
+
+async function submitImage(path, data, allowDone = false) {
+  if (!app.ui.settings.getSettingValue(SETTING_ENABLED, true)) throw new Error(t("Enable Image Ledger before queueing from this panel.", "请先启用原图台账，再从面板排队。"));
+  const binding = bindingsForPrompt(data);
+  const staged = await fetchJson("/image_ledger/global/stage", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path, reserve: true, allow_done: allowDone, ...binding }),
+  });
+  const run = staged.run;
+  data.output[binding.source_node_id].inputs.image = staged.load_name;
+  const serialized = data.workflow.nodes?.find((node) => String(node.id) === binding.source_node_id);
+  if (serialized?.widgets_values) serialized.widgets_values[0] = staged.load_name;
+  data.workflow.extra = { ...data.workflow.extra, image_ledger: binding,
+    image_ledger_run: { ...binding, token: run.token } };
+  try {
+    const result = await originalQueuePrompt.call(api, 0, data);
+    if (!result?.prompt_id) throw new Error(t("ComfyUI rejected this prompt.", "ComfyUI 未接受本次排队。"));
+    // Submission is accepted even if the following status update loses its connection.
+    await fetchJson(`/image_ledger/global/run/${run.token}`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "bind", prompt_id: result.prompt_id }),
+    }).catch(() => {});
+    return { ...run, prompt_id: result.prompt_id };
+  } catch (error) {
+    // The server checks the actual queue before releasing an uncertain submission.
+    let released = false;
+    await fetchJson(`/image_ledger/global/run/${run.token}`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "release" }),
+    }).then(() => { released = true; }).catch(() => {});
+    if (!released) {
+      const current = await fetchJson(`/image_ledger/global/run/${run.token}`).catch(() => null);
+      if (current?.run?.prompt_id && current.run.state !== "failed") return current.run;
+      error.reservation = run;
+    }
+    throw error;
   }
-  const button = document.querySelector("#queue-button, button.queue-btn, .queue-button");
-  if (button) button.click();
-  else throw new Error(t("Queue button not found; use ComfyUI's Queue button.", "找不到 Queue 按钮，请手动点右上角 Queue。"));
+}
+
+function installQueueTracking() {
+  if (originalQueuePrompt) return;
+  originalQueuePrompt = api.queuePrompt;
+  api.queuePrompt = async function (number, data, ...options) {
+    if (data.workflow?.extra?.image_ledger_run) {
+      data = { ...data, workflow: { ...data.workflow, extra: { ...data.workflow.extra } } };
+      delete data.workflow.extra.image_ledger_run; // A ticket embedded in an old video is never reusable.
+    }
+    if (!app.ui.settings.getSettingValue(SETTING_ENABLED, true) ||
+        Object.values(data.output || {}).some((node) => String(node.class_type).startsWith("ImageLedger_"))) {
+      return originalQueuePrompt.call(this, number, data, ...options);
+    }
+    const binding = bindingsForPrompt(data, false);
+    if (!binding || options[0]?.partialExecutionTargets?.length) return originalQueuePrompt.call(this, number, data, ...options);
+    const path = data.output[binding.source_node_id]?.inputs?.image;
+    if (!path) return originalQueuePrompt.call(this, number, data, ...options);
+    // Keep manual Run behavior (including intentional reruns), while reserving its source.
+    const staged = await fetchJson("/image_ledger/global/stage", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, reserve: true, allow_done: true, ...binding }),
+    });
+    const prompt = structuredClone(data);
+    prompt.workflow.extra = { ...prompt.workflow.extra, image_ledger: binding,
+      image_ledger_run: { ...binding, token: staged.run.token } };
+    try {
+      const result = await originalQueuePrompt.call(this, number, prompt, ...options);
+      if (!result?.prompt_id) throw new Error("ComfyUI did not accept the prompt.");
+      await fetchJson(`/image_ledger/global/run/${staged.run.token}`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "bind", prompt_id: result.prompt_id }),
+      }).catch(() => {});
+      return result;
+    } catch (error) {
+      await fetchJson(`/image_ledger/global/run/${staged.run.token}`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "release" }),
+      }).catch(() => {});
+      throw error;
+    }
+  };
+}
+
+const batchRunner = new BatchRunner({
+  submit: (path, data) => submitImage(path, data),
+  poll: async (token) => (await fetchJson(`/image_ledger/global/run/${token}`)).run,
+  onUpdate: () => renderBatch(),
+});
+
+function renderBatch() {
+  const panel = document.getElementById(PANEL_ID);
+  const line = panel?.querySelector("[data-role=batch-status]");
+  if (!line) return;
+  const states = { idle: t("Ready", "就绪"), running: t("Running", "运行中"), paused: t("Paused", "已暂停"),
+    stopping: t("Stopping after current run", "本张结束后停止"), stopped: t("Stopped", "已停止"),
+    done: t("Finished", "已完成"), failed: t("Stopped on error", "遇错停止") };
+  line.textContent = `${states[batchRunner.state]} · ${batchRunner.completed}/${batchRunner.paths.length} ${t("completed", "成功")} · ${batchRunner.failed} ${t("failed", "失败")}${batchRunner.error ? ` · ${batchRunner.error}` : ""}`;
+  const active = batchPreparing || ["running", "paused", "stopping"].includes(batchRunner.state) || !!batchRunner.current;
+  for (const name of ["batch", "run", "rerun", "poor", "relocate", "undo", "scan", "setup"]) {
+    const button = panel.querySelector(`[data-act=${name}]`);
+    if (button) button.disabled = active;
+  }
+  panel.querySelector("[data-act=pause]").disabled = batchRunner.state !== "running";
+  panel.querySelector("[data-act=resume]").disabled = batchRunner.state !== "paused";
+  panel.querySelector("[data-act=stop]").disabled = !active;
+}
+
+async function startBatch(paths = null) {
+  if (batchPreparing) throw new Error(t("Preparing the batch…", "正在准备批次…"));
+  batchPreparing = true;
+  renderBatch();
+  try { await prepareBatch(paths); }
+  finally { batchPreparing = false; renderBatch(); }
+}
+
+async function prepareBatch(paths = null) {
+  if (!app.ui.settings.getSettingValue(SETTING_ENABLED, true)) throw new Error(t("Enable Image Ledger before running a batch.", "请先启用原图台账。"));
+  if (batchRunner.current || batchRunner.pumping || batchRunner.state === "paused") throw new Error(t("Stop or finish the current batch first.", "请先停止或完成当前批次。"));
+  const template = await snapshotPrompt();
+  if (!paths) {
+    const folder = selectedFolder();
+    if (!folder) throw new Error(t("Select a category first.", "请先选择分类。"));
+    paths = [];
+    const max = Number(document.querySelector(`#${PANEL_ID} [data-role=batch-limit]`).value);
+    if (!Number.isInteger(max) || max < 0 || max > 100000) throw new Error(t("Image limit must be an integer from 0 to 100000.", "张数限制必须是 0 到 100000 的整数。"));
+    const plan = await fetchJson("/image_ledger/global/batch_plan", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ folder, limit: max }),
+    });
+    paths = plan.paths;
+  }
+  if (!paths.length) throw new Error(t("No pending images to run.", "没有可运行的待处理图片。"));
+  const policy = document.querySelector(`#${PANEL_ID} [data-role=batch-policy]`).value;
+  void batchRunner.start(paths, template, policy).catch((error) => toast(String(error.message || error), "error"));
+  toast(t(`Batch started: ${paths.length} images. Keep this browser tab open.`, `批次已启动：${paths.length} 张。请保持此浏览器页面打开。`));
+}
+
+async function runImage(path, allowDone = false) {
+  if (batchRunner.current || batchRunner.pumping || batchRunner.state === "paused") throw new Error(t("Stop or finish the batch before running another image.", "请先停止或完成当前批次，再单独运行图片。"));
+  await applyPickedToLoader(path);
+  const run = await submitImage(path, await snapshotPrompt(), allowDone);
+  toast(t(`Queued ${path}`, `已排队：${path}`));
+  return run;
 }
 
 async function runPicked() {
   const path = lastPick?.selected || currentImagePath();
-  if (!path) throw new Error(t("No image is selected. Pick one first.", "还没有预览图。先点「随机抽一张」。"));
-  const staged = await fetchJson("/image_ledger/global/stage", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ path }),
-  });
-  await applyPickedToLoader(staged.load_name);
-  toast(t(`Selected ${staged.source || path}; queueing…`, `已选中 ${staged.source || path}，开始排队…`));
-  await queueCurrentPrompt();
+  if (!path) throw new Error(t("Select an image first.", "请先选一张图片。"));
+  return runImage(path);
 }
 
 async function rerunLast() {
-  const hint = lastUsedPath || lastPick?.selected || currentImagePath();
   const staged = await fetchJson("/image_ledger/global/rerun_last", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ path: hint || "" }),
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: lastUsedPath || "" }),
   });
-  const path = staged.load_name || staged.source;
-  if (!path) throw new Error(t("The previous source has no usable path.", "上一张原图没有可用路径。"));
-  lastUsedPath = path;
-  const folder = staged.folder || selectedFolder() || lastPick?.folder || "";
-  if (folder) setSelectedFolder(folder);
-  lastPick = {
-    selected: path,
-    folder,
-    image: staged.image,
-  };
-  showPreview(lastPick);
-  await applyPickedToLoader(path);
-  toast(t(`Rerunning ${path}; queueing…`, `重跑上一张：${path}，开始排队…`));
-  await queueCurrentPrompt();
+  lastUsedPath = staged.load_name || staged.source;
+  return runImage(lastUsedPath, true);
 }
 
 async function markPoor() {
@@ -754,6 +790,11 @@ function renderPanel(data) {
         <select data-role="folder"></select>
       </div>
       <div class="image_ledger-global-btns">
+        <button data-act="setup">${t("Setup & check", "设置与检查")}</button>
+        <button data-act="history">${t("Source & video history", "原图与成片记录")}</button>
+        <button data-act="refresh">${t("Refresh", "刷新图库")}</button>
+      </div>
+      <div class="image_ledger-global-btns">
         <button data-act="browse" data-primary="1">${t("Open gallery", "浏览大图选图")}</button>
         <button data-act="pick">${t("Random pick", "随机抽一张")}</button>
         <button data-act="skip">${t("Another", "换一张")}</button>
@@ -765,6 +806,26 @@ function renderPanel(data) {
         <img alt="${t("Preview", "预览")}">
       </div>
       <div class="image_ledger-preview-path"></div>
+      <details class="ledger-batch-controls" open>
+        <summary>${t("Batch processing", "批量运行")}</summary>
+        <label>${t("Image limit (0 = all pending)", "张数限制（0 = 全部待处理）")}
+          <input data-role="batch-limit" type="number" min="0" max="100000" value="10">
+        </label>
+        <label>${t("On failure", "遇到失败")}
+          <select data-role="batch-policy">
+            <option value="stop">${t("Stop", "停止批次")}</option>
+            <option value="skip">${t("Skip and continue", "跳过并继续")}</option>
+          </select>
+        </label>
+        <div class="image_ledger-global-btns">
+          <button data-act="batch" data-primary="1">${t("Run category", "运行本分类")}</button>
+          <button data-act="pause">${t("Pause", "暂停")}</button>
+          <button data-act="resume">${t("Resume", "继续")}</button>
+          <button data-act="stop">${t("Stop after current", "本张后停止")}</button>
+        </div>
+        <p data-role="batch-status" aria-live="polite"></p>
+        <small>${t("Runs the workflow captured at start. Keep this tab open.", "使用启动时的工作流。请保持此页面打开。")}</small>
+      </details>
       <div class="image_ledger-global-btns image_ledger-global-more">
         <button data-act="relocate">${t("Move tracked to _used", "立刻分到 _used")}</button>
         <button data-act="scan">${t("Scan existing videos", "补扫成片")}</button>
@@ -782,6 +843,7 @@ function renderPanel(data) {
     panel.querySelector("select[data-role=folder]").addEventListener("change", (event) => {
       setSelectedFolder(event.target.value);
       lastPick = null;
+      selectedImages.clear();
       showPreview(null);
       renderStats(panel);
       toast(event.target.value
@@ -794,6 +856,13 @@ function renderPanel(data) {
       button.disabled = true;
       try {
         if (button.dataset.act === "browse") await openGallery();
+        if (button.dataset.act === "setup") await openSetup();
+        if (button.dataset.act === "history") await openHistory();
+        if (button.dataset.act === "refresh") await refreshStatus();
+        if (button.dataset.act === "batch") await startBatch();
+        if (button.dataset.act === "pause") batchRunner.pause();
+        if (button.dataset.act === "resume") void batchRunner.resume();
+        if (button.dataset.act === "stop") batchRunner.stop();
         if (button.dataset.act === "pick") await randomPick(true);
         if (button.dataset.act === "skip") await randomPick(true);
         if (button.dataset.act === "run") await runPicked();
@@ -806,6 +875,7 @@ function renderPanel(data) {
         toast(String(error.message || error), "error");
       } finally {
         button.disabled = false;
+        renderBatch();
       }
     });
   }
@@ -813,6 +883,7 @@ function renderPanel(data) {
   panel.style.display = enabled ? "block" : "none";
   if (data?.folders) fillFolderSelect(data.folders, selectedFolder());
   renderStats(panel);
+  renderBatch();
 }
 
 function setCollapsed(panel, collapsed) {
@@ -852,7 +923,9 @@ function decorateLoadImageWidgets(node) {
   const donePrefix = /^\[(?:done|已跑)\]\s*/i;
   for (const widget of node.widgets) {
     if (!widget || widget.name !== "image" || !Array.isArray(widget.options?.values)) continue;
-    const raw = widget.options.values;
+    const raw = [...new Set([...(widget._imageLedgerAllValues || []), ...widget.options.values]
+      .map((value) => String(value).replace(donePrefix, "")))];
+    widget._imageLedgerAllValues = raw;
     const current = String(widget.value || "").replace(donePrefix, "").replaceAll("\\", "/");
     const next = [];
     for (const value of raw) {
@@ -861,7 +934,7 @@ function decorateLoadImageWidgets(node) {
       const used = isUsedName(clean);
       const isCurrent = clean.replaceAll("\\", "/") === current;
       if (used && hide && !isCurrent) continue;
-      next.push(used && !isCurrent ? `[${t("done", "已跑")}] ${clean}` : clean);
+      next.push(clean);
     }
     if (current && !next.some((value) => String(value).replace(donePrefix, "").replaceAll("\\", "/") === current)) {
       next.unshift(current);
@@ -871,9 +944,6 @@ function decorateLoadImageWidgets(node) {
       if (current && next.some((value) => String(value).replace(donePrefix, "").replaceAll("\\", "/") === current)) {
         widget.value = current;
       } else if (hide && next.length) widget.value = next[0];
-      else if (!hide && !donePrefix.test(String(widget.value))) {
-        widget.value = `[${t("done", "已跑")}] ${widget.value.replace(donePrefix, "")}`;
-      }
     }
   }
 }
@@ -921,7 +991,7 @@ app.registerExtension({
       type: "boolean",
       defaultValue: true,
       category: ["Image Ledger", "Global tracking", "Hide completed"],
-      tooltip: t("When disabled, completed entries remain visible with a [done] prefix.", "关闭后，已完成条目会保留并带 [已跑] 前缀。"),
+      tooltip: t("When disabled, completed entries remain available for intentional reruns.", "关闭后，已完成条目仍可选择，用于主动重跑。"),
     },
   ],
   commands: [
@@ -953,6 +1023,13 @@ app.registerExtension({
   ],
   async setup() {
     ensureStyle();
+    installQueueTracking();
+    window.addEventListener("beforeunload", (event) => {
+      if (batchPreparing || batchRunner.current || ["running", "paused", "stopping"].includes(batchRunner.state)) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
+    });
     try {
       await syncSettingsToBackend();
       await refreshStatus();
@@ -983,6 +1060,11 @@ app.registerExtension({
     const name = node?.comfyClass || node?.type;
     if (name === "LoadImage" || name === "LoadImageMask") {
       decorateLoadImageWidgets(node);
+    }
+  },
+  beforeRegisterNodeDef(_nodeType, nodeData) {
+    if (nodeData.output_node && /video|gif/i.test(`${nodeData.name} ${nodeData.display_name || ""}`)) {
+      videoWriterTypes.add(nodeData.name);
     }
   },
 });

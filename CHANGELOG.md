@@ -4,6 +4,38 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-10-07
+
+### Added
+
+- Global panel batch processing for a category or selected gallery images, with limits, pause/resume, stop-after-current, and stop/skip failure policies.
+- Per-workflow source and final-video bindings with Setup & check.
+- Searchable, paged source/video history with inline playback, per-image rerun, and non-destructive completion reset.
+- Gallery pagination, search, natural filename/date sorting, multi-selection, and Left/Right keyboard previews.
+- Direct library-root image selection; category folders are now optional.
+- Durable content reservations for panel submissions and recognized full video workflows, including restart recovery and failure/queue-removal release.
+- Python route/concurrency regressions, dependency-free JavaScript batch tests, bilingual browser checks, and Windows CI coverage.
+- Current English/Chinese UI previews and launch announcement/demo drafts.
+
+### Fixed
+
+- Renamed completed copies are excluded by content before selection; new content at an old completed filename remains pending.
+- Identical pending copies count as one selectable source within a category.
+- Unrelated same-basename images are no longer marked completed or hidden.
+- Ambiguous image loaders and video writers are not silently guessed; unrelated video outputs cannot complete a source.
+- Explicit source paths take precedence over another browser's last category or unrelated input-root copies.
+- Failed, interrupted, changed-source, and unverifiable-output runs retain pending eligibility. Failed intentional reruns preserve prior completion.
+- Network uncertainty pauses batches with their original ticket instead of resubmitting; workflow snapshots stay fixed across graph changes.
+- Archive directories are pruned before indexing, directory-link cycles are skipped, and batch hashing reuses a single database connection.
+- Esc closes dialogs even when the gallery search field has focus.
+- Video previews are restricted to video files inside ComfyUI output.
+
+### Validation
+
+- Local Python tests: 74 passed, one directory-symlink test skipped because Windows permissions do not allow symlink creation.
+- Nine JavaScript state tests passed, along with English/Chinese browser integration checks.
+- Real ComfyUI/GPU video generation has not yet been verified; browser checks use fixture APIs and sample records.
+
 ## [0.2.0] - 2026-09-26
 
 ### Added
@@ -39,6 +71,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - English interface with automatic Simplified Chinese localization.
 - Security hardening for input-relative paths and thumbnail size limits.
 
-[Unreleased]: https://github.com/Rona1do/ComfyUI-Image-Ledger/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Rona1do/ComfyUI-Image-Ledger/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Rona1do/ComfyUI-Image-Ledger/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Rona1do/ComfyUI-Image-Ledger/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Rona1do/ComfyUI-Image-Ledger/releases/tag/v0.1.0

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import traceback
 from pathlib import Path
@@ -162,8 +163,7 @@ async def list_images_handler(request: web.Request) -> web.Response:
 
 async def global_status_handler(request: web.Request) -> web.Response:
     from .global_settings import GLOBAL_CAMPAIGN, load_settings
-    from .global_tracker import last_result, list_pick_folders
-    from .nodes import _ledger
+    from .global_tracker import _ledger, completed_library_paths, last_result, list_pick_folders
 
     try:
         ledger = _ledger()
@@ -173,10 +173,10 @@ async def global_status_handler(request: web.Request) -> web.Response:
                 "ok": True,
                 "settings": settings,
                 "status": ledger.status(GLOBAL_CAMPAIGN),
-                "used": ledger.list_used_rel_paths(GLOBAL_CAMPAIGN),
+                "used": await asyncio.to_thread(completed_library_paths),
                 "recent": ledger.recent_global_events(GLOBAL_CAMPAIGN, 12),
                 "last": last_result(),
-                "folders": list_pick_folders(),
+                "folders": await asyncio.to_thread(list_pick_folders),
             }
         )
     except Exception as error:
@@ -219,7 +219,7 @@ async def global_scan_handler(request: web.Request) -> web.Response:
             move = bool(body.get("move"))
         else:
             move = bool(load_settings().get("auto_move", False))
-        payload = scan_existing_videos(
+        payload = await asyncio.to_thread(scan_existing_videos,
             move=move,
             limit=int(body.get("limit") or 0),
         )
@@ -233,7 +233,7 @@ async def global_relocate_handler(request: web.Request) -> web.Response:
     from .global_tracker import relocate_recorded
 
     try:
-        payload = relocate_recorded(force_move=True)
+        payload = await asyncio.to_thread(relocate_recorded, force_move=True)
         return web.json_response(payload)
     except Exception as error:
         traceback.print_exc()
@@ -244,7 +244,7 @@ async def global_undo_handler(request: web.Request) -> web.Response:
     from .global_tracker import undo_last
 
     try:
-        payload = undo_last()
+        payload = await asyncio.to_thread(undo_last)
         status = 200 if payload.get("ok") else 409
         return web.json_response(payload, status=status)
     except Exception as error:
@@ -262,7 +262,7 @@ async def global_rerun_last_handler(request: web.Request) -> web.Response:
     if not isinstance(body, dict):
         body = {}
     try:
-        payload = stage_last_run(str(body.get("path") or body.get("annotated") or ""))
+        payload = await asyncio.to_thread(stage_last_run, str(body.get("path") or body.get("annotated") or ""))
         status = 200 if payload.get("ok") else 409
         return web.json_response(payload, status=status)
     except Exception as error:
@@ -280,7 +280,7 @@ async def global_mark_poor_handler(request: web.Request) -> web.Response:
     if not isinstance(body, dict):
         body = {}
     try:
-        payload = mark_poor_quality(str(body.get("path") or body.get("annotated") or ""))
+        payload = await asyncio.to_thread(mark_poor_quality, str(body.get("path") or body.get("annotated") or ""))
         status = 200 if payload.get("ok") else 409
         return web.json_response(payload, status=status)
     except Exception as error:
@@ -289,7 +289,7 @@ async def global_mark_poor_handler(request: web.Request) -> web.Response:
 
 
 async def global_stage_handler(request: web.Request) -> web.Response:
-    from .global_tracker import stage_for_loadimage
+    from .global_tracker import reserve_for_loadimage, stage_for_loadimage
 
     try:
         body = await request.json()
@@ -301,9 +301,17 @@ async def global_stage_handler(request: web.Request) -> web.Response:
     if not path:
         return _json_error("A source image path is required.")
     try:
-        payload = stage_for_loadimage(path)
+        if body.get("reserve"):
+            payload = await asyncio.to_thread(
+                reserve_for_loadimage, path, str(body.get("source_node_id") or ""),
+                str(body.get("output_node_id") or ""), bool(body.get("allow_done", False)),
+            )
+        else:
+            payload = await asyncio.to_thread(stage_for_loadimage, path)
         status = 200 if payload.get("ok") else 409
         return web.json_response(payload, status=status)
+    except (LedgerError, ValueError, FileNotFoundError) as error:
+        return _json_error(str(error), status=409)
     except Exception as error:
         traceback.print_exc()
         return _json_error(f"Internal error: {error}", status=500)
@@ -320,8 +328,8 @@ async def global_thumb_handler(request: web.Request) -> web.Response:
     except ValueError:
         size = 360
     try:
-        data = thumbnail_jpeg(rel, size=size)
-        return web.Response(body=data, content_type="image/jpeg", headers={"Cache-Control": "max-age=86400"})
+        data = await asyncio.to_thread(thumbnail_jpeg, rel, size=size)
+        return web.Response(body=data, content_type="image/jpeg", headers={"Cache-Control": "no-cache"})
     except FileNotFoundError:
         return _json_error("Source image not found.", status=404)
     except Exception as error:
@@ -339,9 +347,15 @@ async def global_list_folder_handler(request: web.Request) -> web.Response:
     except ValueError:
         limit = 400
     try:
-        payload = list_folder_images(folder, query=query, limit=limit)
+        offset = max(0, int(request.rel_url.query.get("offset", "0")))
+        sort = str(request.rel_url.query.get("sort", "name"))
+        if sort not in {"name", "name_desc", "newest", "oldest"}:
+            return _json_error("Invalid sort order.")
+        payload = await asyncio.to_thread(list_folder_images, folder, query=query, limit=limit, offset=offset, sort=sort)
         status = 200 if payload.get("ok") else 409
         return web.json_response(payload, status=status)
+    except ValueError as error:
+        return _json_error(str(error))
     except Exception as error:
         traceback.print_exc()
         return _json_error(f"Internal error: {error}", status=500)
@@ -361,7 +375,7 @@ async def global_random_pick_handler(request: web.Request) -> web.Response:
     if not current and not folder:
         return _json_error("Select a category folder first.")
     try:
-        payload = random_pick_from_folder(
+        payload = await asyncio.to_thread(random_pick_from_folder,
             current,
             folder=folder,
             skip_current=bool(body.get("skip_current", True)),
@@ -386,7 +400,7 @@ async def global_mark_handler(request: web.Request) -> web.Response:
     if not annotated:
         return _json_error("Provide a source path relative to ComfyUI/input.")
     try:
-        payload = mark_sources(
+        payload = await asyncio.to_thread(mark_sources,
             annotated_paths=[annotated],
             workflow_name=str(body.get("workflow_name") or "Manual mark"),
             force_move=body.get("move"),
@@ -395,6 +409,127 @@ async def global_mark_handler(request: web.Request) -> web.Response:
     except Exception as error:
         traceback.print_exc()
         return _json_error(f"Internal error: {error}", status=500)
+
+
+def _queued_run(token: str) -> str:
+    from server import PromptServer
+
+    from .global_tracker import execution_control
+
+    queue = getattr(PromptServer.instance, "prompt_queue", None)
+    if queue is None:
+        return ""
+    running, pending = queue.get_current_queue()
+    for item in [*running, *pending]:
+        if len(item) >= 4 and execution_control(item[3]).get("token") == token:
+            return str(item[1])
+    return ""
+
+
+async def global_run_handler(request: web.Request) -> web.Response:
+    from .global_tracker import _ledger
+    token = request.match_info["token"]
+    ledger = _ledger()
+    run = ledger.global_run(token)
+    if run is None:
+        return _json_error("Run not found.", 404)
+    if run["state"] == "queued" and run["prompt_id"] and not _queued_run(token):
+        ledger.update_global_run(token, "failed", error="Queued prompt was removed before execution.")
+        run = ledger.global_run(token)
+    return web.json_response({"ok": True, "run": run})
+
+
+async def global_batch_plan_handler(request: web.Request) -> web.Response:
+    from .global_sources import input_relative
+    from .global_tracker import _input_root, pending_files_in_category, resolve_pick_folder
+    try:
+        body = await request.json()
+        folder = resolve_pick_folder("", str(body.get("folder") or ""))
+        limit = int(body.get("limit", 10))
+        if not folder or limit < 0 or limit > 100000:
+            return _json_error("Choose a category and an image limit from 0 to 100000.")
+        files = await asyncio.to_thread(pending_files_in_category, folder)
+        paths = [input_relative(path, _input_root()) for path in (files[:limit] if limit else files)]
+        return web.json_response({"ok": True, "folder": folder, "paths": paths, "total": len(files)})
+    except (ValueError, AttributeError) as error:
+        return _json_error(str(error))
+
+
+async def global_run_update_handler(request: web.Request) -> web.Response:
+    from .global_tracker import _ledger
+    token = request.match_info["token"]
+    ledger = _ledger()
+    run = ledger.global_run(token)
+    if run is None:
+        return _json_error("Run not found.", 404)
+    try:
+        body = await request.json()
+        if body.get("action") == "release":
+            prompt_id = _queued_run(token)
+            if prompt_id or run["state"] == "running":
+                if prompt_id:
+                    ledger.bind_global_prompt(token, prompt_id)
+                return _json_error("Prompt is queued or running; its reservation is retained.", 409)
+            ledger.update_global_run(token, "failed", error="Submission failed before execution.")
+        elif body.get("action") == "bind" and body.get("prompt_id"):
+            ledger.bind_global_prompt(token, str(body["prompt_id"]))
+        else:
+            return _json_error("Invalid run action.")
+        return web.json_response({"ok": True, "run": ledger.global_run(token)})
+    except (ValueError, AttributeError) as error:
+        return _json_error(str(error))
+
+
+async def global_history_handler(request: web.Request) -> web.Response:
+    from .global_tracker import _ledger, _output_root, safe_input_file
+    try:
+        limit = max(1, min(200, int(request.query.get("limit", "40"))))
+        offset = max(0, int(request.query.get("offset", "0")))
+    except ValueError:
+        return _json_error("Invalid pagination.")
+    payload = await asyncio.to_thread(_ledger().global_history, limit, offset, request.query.get("q", ""))
+    for item in payload["items"]:
+        item["source"] = item.get("moved_to") or item["rel_path"]
+        src = safe_input_file(item["source"])
+        item["source_available"] = bool(src and _ledger().hash_file_cached(src) == item["sha256"])
+        item["video"] = ""
+        if item.get("output_path"):
+            try:
+                path = Path(item["output_path"]).resolve()
+                if path.is_file() and path.is_relative_to(_output_root().resolve()):
+                    item["video"] = path.relative_to(_output_root().resolve()).as_posix()
+            except OSError:
+                pass
+    return web.json_response({"ok": True, "offset": offset, "limit": limit, **payload})
+
+
+async def global_reset_handler(request: web.Request) -> web.Response:
+    from .global_tracker import _ledger
+    try:
+        body = await request.json()
+        digest = str(body.get("sha256") or "").lower()
+        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            return _json_error("A valid content hash is required.")
+        changed = _ledger().reset_global_source(digest)
+        return web.json_response({"ok": True, "changed": changed})
+    except LedgerError as error:
+        return _json_error(str(error), 409)
+    except (ValueError, AttributeError) as error:
+        return _json_error(str(error))
+
+
+async def global_video_handler(request: web.Request) -> web.Response:
+    from .global_sources import DEFAULT_VIDEO_EXTENSIONS, logical_join
+    from .global_tracker import _output_root
+    try:
+        path = logical_join(_output_root(), request.query.get("path", "")).resolve()
+        if not path.is_relative_to(_output_root().resolve()) or path.suffix.lower() not in DEFAULT_VIDEO_EXTENSIONS:
+            return _json_error("Invalid output video path.", 403)
+        if not path.is_file():
+            return _json_error("Video not found.", 404)
+        return web.FileResponse(path)
+    except (ValueError, OSError):
+        return _json_error("Invalid video path.")
 
 
 def register_routes() -> None:
@@ -424,6 +559,12 @@ def register_routes() -> None:
     routes.get("/image_ledger/global/list_folder")(global_list_folder_handler)
     routes.get("/image_ledger/global/thumb")(global_thumb_handler)
     routes.post("/image_ledger/global/stage")(global_stage_handler)
+    routes.get("/image_ledger/global/run/{token}")(global_run_handler)
+    routes.post("/image_ledger/global/batch_plan")(global_batch_plan_handler)
+    routes.post("/image_ledger/global/run/{token}")(global_run_update_handler)
+    routes.get("/image_ledger/global/history")(global_history_handler)
+    routes.post("/image_ledger/global/reset")(global_reset_handler)
+    routes.get("/image_ledger/global/video")(global_video_handler)
     print(
         "[ComfyUI Image Ledger] Registered preview API and global tracker routes"
     )

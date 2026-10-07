@@ -1,0 +1,13 @@
+{
+  "name": "comfyui-image-ledger-dev",
+  "private": true,
+  "version": "0.0.0",
+  "scripts": {
+    "check": "node --check web/global_tracker.js && node --check web/image_ledger.js && node --check web/ledger_core.js && node --check web/ledger_views.js",
+    "test": "node --test tests/test_ledger_core.mjs",
+    "test:browser": "node tests/test_frontend_browser.cjs"
+  },
+  "devDependencies": {
+    "playwright": "1.62.1"
+  }
+}

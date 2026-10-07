@@ -9,8 +9,7 @@ body:
       options:
         - label: I searched existing issues.
           required: true
-        - label: I backed up my source library before testing file moves.
-          required: true
+        - label: If testing file moves, I used disposable or backed-up source images.
         - label: I removed private images, tokens, and personal paths from this report.
           required: true
   - type: textarea
@@ -31,10 +30,22 @@ body:
       required: true
   - type: input
     attributes:
+      label: ComfyUI frontend version
+      description: Find this in ComfyUI's About/version information.
+  - type: input
+    attributes:
       label: Image Ledger version
-      placeholder: 0.1.0
+      placeholder: 0.2.0 or development commit
     validations:
       required: true
+  - type: dropdown
+    attributes:
+      label: Affected operation
+      options: [Setup or installation, Gallery or random pick, Single run or rerun, Category or selected-image batch, History or video preview, File moves or undo, Advanced nodes, Other]
+  - type: input
+    attributes:
+      label: Video writer and source loader
+      placeholder: LoadImage → SaveVideo, or LoadImage → VHS_VideoCombine
   - type: dropdown
     attributes:
       label: Operating system

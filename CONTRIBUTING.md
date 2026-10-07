@@ -13,10 +13,14 @@ Bug reports, compatibility findings, translations, documentation fixes, and focu
 ```bash
 python -m pip install -r requirements-dev.txt
 python -m unittest discover -s tests -v
-python -m compileall -q .
-node --check web/global_tracker.js
-node --check web/image_ledger.js
+python -m compileall -q -x '[\\/]\.venv[\\/]' .
+npm run check
+npm test
 ```
+
+For browser integration checks, run `npm ci`, then `npm run test:browser` with installed Chrome. On Linux, install Chromium with `npx playwright install --with-deps chromium` and set `LEDGER_BROWSER_CHANNEL=chromium`. Playwright is a development dependency; ComfyUI users do not need npm or additional runtime packages.
+
+`node tests/test_frontend_browser.cjs --screenshots` refreshes the bilingual README previews. The harness uses sample records and illustrative thumbnails. It verifies browser interactions, not GPU generation or real ComfyUI compatibility; those require the manual release checks in [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Pull requests
 
